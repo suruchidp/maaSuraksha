@@ -1,15 +1,14 @@
-"""SHAP explanations for tabular XGBoost models.
+"""SHAP explanations using XGBoost's native TreeSHAP implementation.
 
-SHAP values are only computed from a REAL, LOADED, trained model. If model
-loading, shap import, or the explainer computation fails for any reason we
-return None instead of inventing values. The service is explicitly honest:
-no shap_values are ever fabricated.
+Uses the real, loaded XGBoost model to calculate feature contributions.
+Does not depend on the external Python shap package.
 """
 
 import logging
 from typing import Any
 
 import numpy as np
+import xgboost as xgb
 
 logger = logging.getLogger(__name__)
 
@@ -20,33 +19,63 @@ def compute_shap_values(
     feature_names: list[str],
     max_features: int = 12,
 ) -> dict[str, float] | None:
-    """Return {feature: shap_value} for a single-row prediction, or None."""
     try:
-        import shap
+        if not feature_names:
+            return None
 
-        explainer = shap.TreeExplainer(model)
-        shap_values = explainer.shap_values(features)
-        values = np.asarray(shap_values)
-        if values.size == 0:
+        matrix = np.asarray(features, dtype=float)
+
+        if matrix.ndim == 1:
+            matrix = matrix.reshape(1, -1)
+
+        if matrix.ndim != 2 or matrix.shape[1] != len(feature_names):
+            logger.warning("Feature matrix does not match feature names")
             return None
-        # Binary classifiers can return a 2-element list [negative, positive].
-        if values.ndim == 3 and values.shape[2] == 2:
-            values = values[..., 1]
-        elif values.ndim == 3:
-            values = values[..., 0]
-        # For a single-row matrix, expect shape (1, n_features).
-        if values.ndim == 2 and values.shape[0] == 1:
-            values = values[0]
-        values = values.ravel()
+
+        dmatrix = xgb.DMatrix(
+            matrix,
+            feature_names=feature_names,
+        )
+
+        contributions = np.asarray(
+            model.predict(dmatrix, pred_contribs=True)
+        )
+
+        if contributions.size == 0:
+            return None
+
+        # Binary classification: features + one bias/base-value column.
+        if contributions.ndim == 2:
+            values = contributions[0, :-1]
+
+        elif contributions.ndim == 3:
+            # Select the positive class for binary classification.
+            class_index = 1 if contributions.shape[2] == 2 else 0
+            values = contributions[0, :, class_index]
+
+        else:
+            logger.warning("Unexpected TreeSHAP output shape: %s", contributions.shape)
+            return None
+
         if len(values) != len(feature_names):
-            logger.warning("SHAP value length does not match feature count; ignoring")
+            logger.warning("TreeSHAP contribution count does not match feature count")
             return None
-        ordered: list[tuple[str, float]] = sorted(
-            zip(feature_names, [float(v) for v in values]),
-            key=lambda item: abs(item[1]),
+
+        if not np.all(np.isfinite(values)):
+            logger.warning("TreeSHAP returned non-finite contributions")
+            return None
+
+        ordered = sorted(
+            zip(feature_names, values),
+            key=lambda item: abs(float(item[1])),
             reverse=True,
         )
-        return {name: round(float(v), 6) for name, v in ordered[:max_features]}
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.warning("SHAP computation failed: %s", exc)
+
+        return {
+            name: round(float(value), 6)
+            for name, value in ordered[:max_features]
+        }
+
+    except Exception as exc:
+        logger.warning("Native TreeSHAP computation failed: %s", exc)
         return None
